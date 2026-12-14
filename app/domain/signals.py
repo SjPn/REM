@@ -94,7 +94,7 @@ def _active_listings_for_property(db: Session, property_id: int) -> list[Listing
     )
 
 
-def is_confident_new_object(db: Session, prop: Property) -> bool:
+def _confident_from_listings(prop: Property, listings: list[Listing]) -> bool:
     """Product signal: likely a real new market object, not portal/URL churn.
 
     Requires usable identity (address + area), rejects weak-unique fingerprints,
@@ -102,7 +102,6 @@ def is_confident_new_object(db: Session, prop: Property) -> bool:
     """
     from app.domain.property_match import weak_unique_fingerprint
 
-    listings = _active_listings_for_property(db, int(prop.id))
     if not listings:
         return False
     if any(
@@ -140,6 +139,35 @@ def is_confident_new_object(db: Session, prop: Property) -> bool:
     return has_phone and has_title
 
 
+def is_confident_new_object(db: Session, prop: Property) -> bool:
+    return _confident_from_listings(
+        prop, _active_listings_for_property(db, int(prop.id))
+    )
+
+
+def _active_listings_by_property(
+    db: Session, property_ids: list[int]
+) -> dict[int, list[Listing]]:
+    """One query batch instead of a lookup per new card."""
+    out: dict[int, list[Listing]] = {}
+    ids = list({int(i) for i in property_ids})
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        rows = db.scalars(
+            select(Listing).where(
+                Listing.property_id.in_(chunk),
+                Listing.status.in_(
+                    [ListingStatus.ACTIVE.value, ListingStatus.RELISTED.value]
+                ),
+            )
+        ).all()
+        for lst in rows:
+            if lst.property_id is None:
+                continue
+            out.setdefault(int(lst.property_id), []).append(lst)
+    return out
+
+
 def _count_new_objects(
     db: Session,
     since: datetime,
@@ -155,7 +183,12 @@ def _count_new_objects(
     props = _candidate_new_properties(db, since, deal_type=deal_type)
     if not confident:
         return len(props)
-    return sum(1 for p in props if is_confident_new_object(db, p))
+    by_pid = _active_listings_by_property(db, [int(p.id) for p in props])
+    return sum(
+        1
+        for p in props
+        if _confident_from_listings(p, by_pid.get(int(p.id), []))
+    )
 
 
 def listing_ids_for_new_objects(
@@ -167,11 +200,12 @@ def listing_ids_for_new_objects(
 ) -> list[int]:
     """One representative active listing per confident (or raw) new property."""
     props = _candidate_new_properties(db, since, deal_type=deal_type)
+    by_pid = _active_listings_by_property(db, [int(p.id) for p in props])
     ids: list[int] = []
     for prop in props:
-        if confident and not is_confident_new_object(db, prop):
+        listings = by_pid.get(int(prop.id), [])
+        if confident and not _confident_from_listings(prop, listings):
             continue
-        listings = _active_listings_for_property(db, int(prop.id))
         if not listings:
             continue
         # Prefer multi-source card order: most recently seen.
@@ -350,40 +384,46 @@ def _one_listing_per_property_for_activity(
     deal_type: str | None,
 ) -> list[int]:
     """Pick one card per property; prefer an active listing when the object is still live."""
-    from collections import defaultdict
-
     if not listing_ids:
         return []
-    by_pid: dict[int, list[int]] = defaultdict(list)
+    by_id: dict[int, Listing] = {}
+    for start in range(0, len(listing_ids), 400):
+        chunk = listing_ids[start : start + 400]
+        for lst in db.scalars(select(Listing).where(Listing.id.in_(chunk))).all():
+            by_id[int(lst.id)] = lst
+    by_pid: dict[int, list[int]] = {}
     orphans: list[int] = []
     property_order: list[int] = []
     for lid in listing_ids:
-        lst = db.get(Listing, lid)
+        lst = by_id.get(int(lid))
         if lst is None:
             continue
         if lst.property_id is None:
             orphans.append(int(lid))
             continue
         pid = int(lst.property_id)
-        by_pid[pid].append(int(lid))
+        by_pid.setdefault(pid, []).append(int(lid))
         if pid not in property_order:
             property_order.append(pid)
 
+    active_by = _active_listings_by_property(db, property_order)
     out: list[int] = []
     for pid in property_order:
-        active_q = select(Listing.id).where(
-            Listing.property_id == pid,
-            Listing.status.in_(
-                [ListingStatus.ACTIVE.value, ListingStatus.RELISTED.value]
-            ),
-        )
-        if deal_type:
-            active_q = active_q.where(Listing.deal_type == deal_type)
-        active_id = db.scalar(
-            active_q.order_by(Listing.last_seen_at.desc()).limit(1)
-        )
-        if active_id is not None:
-            out.append(int(active_id))
+        actives = [
+            row
+            for row in active_by.get(pid, [])
+            if deal_type is None or row.deal_type == deal_type
+        ]
+        if actives:
+            actives.sort(
+                key=lambda row: (
+                    row.last_seen_at is not None,
+                    row.last_seen_at or row.first_seen_at,
+                    row.id,
+                ),
+                reverse=True,
+            )
+            out.append(int(actives[0].id))
         else:
             out.append(by_pid[pid][0])
     out.extend(orphans)

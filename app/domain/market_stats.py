@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import String, select, type_coerce
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -244,10 +244,22 @@ def _slice_from_buckets(
     )
 
 
+def _rent_opex(raw: str | None, title: str | None, description: str | None) -> str:
+    """Stored opex wins. Otherwise the same text check as the listing card."""
+    from app.domain.signals import detect_opex
+
+    text = raw or ""
+    if '"opex": "without"' in text or '"opex":"without"' in text:
+        return "without"
+    if '"opex": "with"' in text or '"opex":"with"' in text:
+        return "with"
+    if '"opex": "unknown"' in text or '"opex":"unknown"' in text:
+        return "unknown"
+    return detect_opex(title, description)
+
+
 def compute_all_market_stats(db: Session) -> dict[str, MarketSlice]:
     """One DB pass for sale + all rent OPEX cohorts (was 5 full scans)."""
-    from app.domain.listing_stats import is_excluded_from_stats
-    from app.domain.signals import resolve_listing_opex
     from app.domain.ttl_cache import cache_get
 
     def _build() -> dict[str, MarketSlice]:
@@ -262,80 +274,89 @@ def compute_all_market_stats(db: Session) -> dict[str, MarketSlice]:
         rent_unknown_city: list[float] = []
         rent_unknown_by = {d: [] for d in KYIV_DISTRICTS}
 
-        from sqlalchemy.orm import load_only
-
-        q = (
-            select(Listing)
-            .where(
-                Listing.status.in_(["active", "relisted"]),
-                Listing.price.is_not(None),
-                Listing.area_sqm.is_not(None),
-                Listing.area_sqm > 0,
-                Listing.deal_type.in_(["sale", "rent"]),
-            )
-            .options(
-                load_only(
-                    Listing.id,
-                    Listing.deal_type,
-                    Listing.price,
-                    Listing.currency,
-                    Listing.area_sqm,
-                    Listing.district,
-                    Listing.address_raw,
-                    Listing.title,
-                    Listing.description,
-                    Listing.city,
-                    Listing.raw_extra,
-                    Listing.exclude_from_stats,
-                )
-            )
+        base = (
+            Listing.status.in_(["active", "relisted"]),
+            Listing.price.is_not(None),
+            Listing.area_sqm.is_not(None),
+            Listing.area_sqm > 0,
         )
-        for lst in db.scalars(q):
-            if is_excluded_from_stats(lst):
-                continue
-            usd = to_usd(float(lst.price), lst.currency)
+        # Columns only: a full Listing pulls the JSON blob and is the slow part.
+        common = (
+            Listing.price,
+            Listing.currency,
+            Listing.area_sqm,
+            Listing.district,
+            Listing.address_raw,
+            Listing.title,
+            Listing.city,
+            Listing.exclude_from_stats,
+        )
+        sale_rows = db.execute(
+            select(*common).where(*base, Listing.deal_type == "sale")
+        ).all()
+        rent_rows = db.execute(
+            select(
+                *common,
+                Listing.description,
+                type_coerce(Listing.raw_extra, String).label("raw_extra"),
+            ).where(*base, Listing.deal_type == "rent")
+        ).all()
+
+        def _take(row, *, description: str | None = None, raw: str | None = None):
+            if row.exclude_from_stats:
+                return None
+            usd = to_usd(float(row.price), row.currency)
             if usd is None or not math.isfinite(usd):
-                continue
-            area = float(lst.area_sqm)
+                return None
+            area = float(row.area_sqm)
             if area <= 0:
-                continue
+                return None
             psm = usd / area
             if not math.isfinite(psm):
-                continue
-            district = normalize_district(lst.district) or extract_district(
-                lst.address_raw, lst.title, lst.city
+                return None
+            district = normalize_district(row.district) or extract_district(
+                row.address_raw, row.title, row.city
             )
-            city = (lst.city or "").lower()
-            is_kyiv_city = "київ" in city or "киев" in city or "kyiv" in city
+            city = (row.city or "").lower()
+            is_kyiv = "київ" in city or "киев" in city or "kyiv" in city
+            return psm, district, is_kyiv, description, raw
 
-            if lst.deal_type == "sale":
-                if psm < _SALE_PSM_MIN or psm > _SALE_PSM_MAX:
-                    continue
-                if is_kyiv_city or district:
-                    sale_city.append(psm)
-                if district in sale_by:
-                    sale_by[district].append(psm)
+        for row in sale_rows:
+            got = _take(row)
+            if got is None:
                 continue
+            psm, district, is_kyiv, _, _ = got
+            if psm < _SALE_PSM_MIN or psm > _SALE_PSM_MAX:
+                continue
+            if is_kyiv or district:
+                sale_city.append(psm)
+            if district in sale_by:
+                sale_by[district].append(psm)
 
+        for row in rent_rows:
+            got = _take(row, description=row.description, raw=row.raw_extra)
+            if got is None:
+                continue
+            psm, district, is_kyiv, description, raw = got
             if psm < _RENT_PSM_MIN or psm > _RENT_PSM_MAX:
                 continue
-            if is_kyiv_city or district:
+            if is_kyiv or district:
                 rent_city.append(psm)
             if district in rent_by:
                 rent_by[district].append(psm)
-            opex = resolve_listing_opex(lst)
+            opex = _rent_opex(raw, row.title, description)
             if opex == "with":
-                if is_kyiv_city or district:
+                if is_kyiv or district:
                     rent_with_city.append(psm)
                 if district in rent_with_by:
                     rent_with_by[district].append(psm)
             elif opex == "without":
-                if is_kyiv_city or district:
+                if is_kyiv or district:
                     rent_without_city.append(psm)
                 if district in rent_without_by:
                     rent_without_by[district].append(psm)
             else:
-                if is_kyiv_city or district:
+                if is_kyiv or district:
                     rent_unknown_city.append(psm)
                 if district in rent_unknown_by:
                     rent_unknown_by[district].append(psm)
@@ -353,7 +374,7 @@ def compute_all_market_stats(db: Session) -> dict[str, MarketSlice]:
         }
 
     # Shared by sale/rent UI toggle — keep warm across mode switches.
-    return cache_get("market_stats_all", 180.0, _build)
+    return cache_get("market_stats_all", 900.0, _build)
 
 
 def pick_rent_market_slice(market: dict, opex: str | None = None) -> MarketSlice:

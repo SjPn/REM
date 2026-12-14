@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    event,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -218,15 +219,27 @@ def get_engine():
         settings = get_settings()
         connect_args = {}
         if settings.database_url.startswith("sqlite"):
-            connect_args = {"check_same_thread": False, "timeout": 30}
+            connect_args = {"check_same_thread": False, "timeout": 5}
         _engine = create_engine(
             settings.database_url,
             future=True,
             echo=False,
             connect_args=connect_args,
         )
+        if settings.database_url.startswith("sqlite"):
+            event.listen(_engine, "connect", _sqlite_pragmas)
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
     return _engine
+
+
+def _sqlite_pragmas(dbapi_connection, _record) -> None:
+    """Let the site read while a crawl writes. Without WAL a tab waits on the lock."""
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.close()
 
 
 def get_session_factory():
@@ -258,5 +271,17 @@ def _migrate_sqlite(engine) -> None:
             text(
                 "UPDATE listings SET exclude_from_stats = 1 "
                 "WHERE exclude_from_stats = 0 AND raw_extra LIKE '%\"price_suspicious\": true%'"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_listings_deal_status "
+                "ON listings (deal_type, status)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_listings_deal_source_seen "
+                "ON listings (deal_type, source, last_seen_at)"
             )
         )

@@ -1132,30 +1132,24 @@ def dashboard(
             signals.update(_annotate_listings(db, missing, market))
     else:
         rep_subq = _one_per_property_id_subquery(filters).subquery()
-        total = (
-            db.scalar(select(func.count()).select_from(rep_subq)) or 0
-        )
         price_rows = db.execute(
             select(
+                Listing.id,
                 Listing.price,
                 Listing.currency,
                 Listing.area_sqm,
                 Listing.deal_type,
                 Listing.price_per_sqm,
-            ).join(rep_subq, Listing.id == rep_subq.c.listing_id)
+            )
+            .join(rep_subq, Listing.id == rep_subq.c.listing_id)
+            .order_by(Listing.id.desc())
         ).all()
+        total = len(price_rows)
         selection_stats = selection_price_stats(price_rows)
         pages = max(1, (total + per_page - 1) // per_page)
         page = min(page, pages)
         offset = (page - 1) * per_page
-        rep_ids = list(
-            db.scalars(
-                select(rep_subq.c.listing_id)
-                .order_by(rep_subq.c.listing_id.desc())
-                .offset(offset)
-                .limit(per_page)
-            ).all()
-        )
+        rep_ids = [row.id for row in price_rows[offset : offset + per_page]]
         if rep_ids:
             listings = list(
                 db.scalars(select(Listing).where(Listing.id.in_(rep_ids))).all()
@@ -1177,7 +1171,11 @@ def dashboard(
         r[0]
         for r in db.execute(
             select(Listing.property_type, func.count())
-            .where(Listing.property_type.is_not(None), Listing.deal_type == deal_type)
+            .where(
+                Listing.property_type.is_not(None),
+                Listing.deal_type == deal_type,
+                Listing.status.in_(["active", "relisted"]),
+            )
             .group_by(Listing.property_type)
             .order_by(func.count().desc())
         ).all()
@@ -1187,7 +1185,10 @@ def dashboard(
         r[0]
         for r in db.execute(
             select(Listing.source, func.count())
-            .where(Listing.deal_type == deal_type)
+            .where(
+                Listing.deal_type == deal_type,
+                Listing.status.in_(["active", "relisted"]),
+            )
             .group_by(Listing.source)
             .order_by(func.count().desc())
         ).all()
