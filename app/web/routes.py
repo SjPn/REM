@@ -547,22 +547,27 @@ def _portal_spreads(db: Session, property_ids: list[int]) -> dict[int, dict]:
     if not property_ids:
         return {}
     uniq = list({int(p) for p in property_ids if p is not None})
-    peers: list[Listing] = []
+    peers: list[tuple] = []
     for chunk in _chunks(uniq):
         peers.extend(
-            db.scalars(
-                select(Listing).where(
+            db.execute(
+                select(
+                    Listing.property_id,
+                    Listing.source,
+                    Listing.price,
+                    Listing.currency,
+                ).where(
                     Listing.property_id.in_(chunk),
                     Listing.status.in_(["active", "relisted"]),
                     Listing.price.is_not(None),
                 )
             ).all()
         )
-    by_pid: dict[int, list[Listing]] = {}
-    for lst in peers:
-        if lst.property_id is None:
+    by_pid: dict[int, list] = {}
+    for pid, source, price, currency in peers:
+        if pid is None:
             continue
-        by_pid.setdefault(int(lst.property_id), []).append(lst)
+        by_pid.setdefault(int(pid), []).append((source, price, currency))
 
     out: dict[int, dict] = {}
     for pid, items in by_pid.items():
@@ -570,12 +575,12 @@ def _portal_spreads(db: Session, property_ids: list[int]) -> dict[int, dict]:
             continue
         usd_vals: list[float] = []
         sources: list[str] = []
-        for lst in items:
-            usd = to_usd(float(lst.price), lst.currency) if lst.price is not None else None
+        for source, price, currency in items:
+            usd = to_usd(float(price), currency) if price is not None else None
             if usd is not None and math.isfinite(usd) and usd > 0:
                 usd_vals.append(usd)
-            if lst.source and lst.source not in sources:
-                sources.append(lst.source)
+            if source and source not in sources:
+                sources.append(source)
         if len(usd_vals) < 2:
             out[pid] = {
                 "count": len(items),
@@ -641,37 +646,46 @@ def _recent_price_drop_map(
     # Price drop may be recorded on a vanished sibling after portal republish.
     missing_ids = [i for i in uniq if i not in out]
     if missing_ids:
-        rows = list(
-            db.scalars(
-                select(Listing).where(
-                    Listing.id.in_(missing_ids),
-                    Listing.property_id.is_not(None),
-                )
-            ).all()
-        )
-        pids = list({int(x.property_id) for x in rows if x.property_id is not None})
-        prop_events: list[PropertyEvent] = []
-        for chunk in _chunks(pids):
-            prop_events.extend(
-                db.scalars(
-                    select(PropertyEvent)
-                    .join(Listing, PropertyEvent.listing_id == Listing.id)
-                    .where(
-                        Listing.property_id.in_(chunk),
-                        PropertyEvent.event_type == EventType.PRICE_CHANGED.value,
-                        PropertyEvent.occurred_at >= since,
-                    )
-                    .order_by(PropertyEvent.occurred_at.desc())
-                ).all()
+        owned = db.execute(
+            select(Listing.id, Listing.property_id).where(
+                Listing.id.in_(missing_ids),
+                Listing.property_id.is_not(None),
             )
+        ).all()
+        pids = list({int(pid) for _lid, pid in owned if pid is not None})
+        listing_pid: dict[int, int] = {}
+        for chunk in _chunks(pids):
+            for lid, pid in db.execute(
+                select(Listing.id, Listing.property_id).where(Listing.property_id.in_(chunk))
+            ):
+                if lid is None or pid is None:
+                    continue
+                listing_pid[int(lid)] = int(pid)
+        prop_events: list[tuple[PropertyEvent, int]] = []
+        sib_ids = list(listing_pid)
+        for chunk in _chunks(sib_ids):
+            found = db.scalars(
+                select(PropertyEvent)
+                .where(
+                    PropertyEvent.listing_id.in_(chunk),
+                    PropertyEvent.event_type == EventType.PRICE_CHANGED.value,
+                    PropertyEvent.occurred_at >= since,
+                )
+                .order_by(PropertyEvent.occurred_at.desc())
+            ).all()
+            for ev in found:
+                if ev.listing_id is None:
+                    continue
+                pid = listing_pid.get(int(ev.listing_id))
+                if pid is None:
+                    continue
+                prop_events.append((ev, pid))
+        prop_events.sort(
+            key=lambda item: item[0].occurred_at or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
         best_by_pid: dict[int, dict] = {}
-        for ev in prop_events:
-            if ev.listing_id is None:
-                continue
-            lst = db.get(Listing, int(ev.listing_id))
-            if lst is None or lst.property_id is None:
-                continue
-            pid = int(lst.property_id)
+        for ev, pid in prop_events:
             if pid in best_by_pid:
                 continue
             payload = ev.payload or {}
@@ -690,11 +704,12 @@ def _recent_price_drop_map(
                 "currency": payload.get("currency"),
                 "occurred_at": ev.occurred_at,
             }
-        for x in rows:
-            if x.id is None or x.property_id is None:
+        for lid, pid in owned:
+            if lid is None or pid is None:
                 continue
-            if int(x.property_id) in best_by_pid:
-                out[int(x.id)] = best_by_pid[int(x.property_id)]
+            drop = best_by_pid.get(int(pid))
+            if drop is not None:
+                out[int(lid)] = drop
     return out
 
 
@@ -1131,19 +1146,39 @@ def dashboard(
         if missing:
             signals.update(_annotate_listings(db, missing, market))
     else:
-        rep_subq = _one_per_property_id_subquery(filters).subquery()
-        price_rows = db.execute(
-            select(
-                Listing.id,
-                Listing.price,
-                Listing.currency,
-                Listing.area_sqm,
-                Listing.deal_type,
-                Listing.price_per_sqm,
-            )
-            .join(rep_subq, Listing.id == rep_subq.c.listing_id)
-            .order_by(Listing.id.desc())
-        ).all()
+        from app.domain.ttl_cache import cache_get
+
+        bind = str(db.get_bind().url)
+        rep_key = f"catalog-reps:{bind}:" + "|".join(
+            [
+                deal_type,
+                source or "",
+                segment or "",
+                district if district in KYIV_DISTRICTS else "",
+                period or "",
+                activity_filter or "",
+                "1" if stats_excluded_filter else "0",
+                "" if area_min is None else str(area_min),
+                "" if area_max is None else str(area_max),
+            ]
+        )
+
+        def _load_reps():
+            rep_subq = _one_per_property_id_subquery(filters).subquery()
+            return db.execute(
+                select(
+                    Listing.id,
+                    Listing.price,
+                    Listing.currency,
+                    Listing.area_sqm,
+                    Listing.deal_type,
+                    Listing.price_per_sqm,
+                )
+                .join(rep_subq, Listing.id == rep_subq.c.listing_id)
+                .order_by(Listing.id.desc())
+            ).all()
+
+        price_rows = cache_get(rep_key, 90.0, _load_reps)
         total = len(price_rows)
         selection_stats = selection_price_stats(price_rows)
         pages = max(1, (total + per_page - 1) // per_page)
@@ -1160,39 +1195,50 @@ def dashboard(
             listings = []
         signals = _annotate_listings(db, listings, market)
 
-    deal_preview = [
-        _deal_card(db, h)
-        for h in recent_deal_hypotheses(
+    deal_preview = _deal_cards(
+        db,
+        recent_deal_hypotheses(
             db, deal_type=deal_type, bucket="likely_deal", hours=168, limit=5
-        )
-    ]
+        ),
+    )
 
-    segments = [
-        r[0]
-        for r in db.execute(
-            select(Listing.property_type, func.count())
-            .where(
-                Listing.property_type.is_not(None),
-                Listing.deal_type == deal_type,
-                Listing.status.in_(["active", "relisted"]),
-            )
-            .group_by(Listing.property_type)
-            .order_by(func.count().desc())
-        ).all()
-        if r[0]
-    ]
-    sources = [
-        r[0]
-        for r in db.execute(
-            select(Listing.source, func.count())
-            .where(
-                Listing.deal_type == deal_type,
-                Listing.status.in_(["active", "relisted"]),
-            )
-            .group_by(Listing.source)
-            .order_by(func.count().desc())
-        ).all()
-    ]
+    from app.domain.ttl_cache import cache_get
+
+    bind = str(db.get_bind().url)
+    segments = cache_get(
+        f"catalog-segments:{bind}:{deal_type}",
+        90.0,
+        lambda: [
+            r[0]
+            for r in db.execute(
+                select(Listing.property_type, func.count())
+                .where(
+                    Listing.property_type.is_not(None),
+                    Listing.deal_type == deal_type,
+                    Listing.status.in_(["active", "relisted"]),
+                )
+                .group_by(Listing.property_type)
+                .order_by(func.count().desc())
+            ).all()
+            if r[0]
+        ],
+    )
+    sources = cache_get(
+        f"catalog-sources:{bind}:{deal_type}",
+        90.0,
+        lambda: [
+            r[0]
+            for r in db.execute(
+                select(Listing.source, func.count())
+                .where(
+                    Listing.deal_type == deal_type,
+                    Listing.status.in_(["active", "relisted"]),
+                )
+                .group_by(Listing.source)
+                .order_by(func.count().desc())
+            ).all()
+        ],
+    )
 
     list_params = {
         "q": q or None,
@@ -1386,12 +1432,12 @@ def market_page(
     yield_by = {r["district"]: r for r in yields["rows"]}
     activity_stats = activity_summary(db, hours=24, deal_type=mode)
     deal_counts = deal_bucket_counts(db, deal_type=mode, hours=168)
-    deal_preview = [
-        _deal_card(db, h)
-        for h in recent_deal_hypotheses(
+    deal_preview = _deal_cards(
+        db,
+        recent_deal_hypotheses(
             db, deal_type=mode, bucket="likely_deal", hours=168, limit=4
-        )
-    ]
+        ),
+    )
     return templates.TemplateResponse(
         request,
         "market.html",
@@ -1476,47 +1522,78 @@ def _hyp_features(hyp: DealHypothesis) -> list[dict]:
     return []
 
 
-def _deal_card(db: Session, hyp: DealHypothesis) -> dict:
-    prop = db.get(Property, hyp.property_id) if hyp.property_id else None
-    listing = db.get(Listing, hyp.listing_id) if hyp.listing_id else None
-    if listing is None and prop is not None:
-        listing = db.scalars(
-            select(Listing)
-            .where(Listing.property_id == prop.id)
-            .order_by(Listing.last_seen_at.desc())
-        ).first()
-    sources: list[str] = []
-    explicit = False
-    if prop is not None:
-        siblings = list(
-            db.scalars(select(Listing).where(Listing.property_id == prop.id)).all()
-        )
-        sources = sorted({s.source for s in siblings if s.source})
-        for s in siblings:
-            raw = (s.source_status_raw or "").lower()
-            if any(x in raw for x in ("sold", "продано", "здано", "арендовано", "орендовано", "rented")):
-                explicit = True
-                break
-    feats = _hyp_features(hyp)
-    if not sources and isinstance(hyp.features, dict):
-        # fallback from score features text
-        pass
+_EXPLICIT_MARKS = ("sold", "продано", "здано", "арендовано", "орендовано", "rented")
+
+
+def _source_label(rows: list[tuple]) -> tuple[list[str], str, bool]:
+    sources = sorted({source for source, _raw in rows if source})
+    explicit = any(
+        mark in (raw or "").lower()
+        for _source, raw in rows
+        for mark in _EXPLICIT_MARKS
+    )
     n_src = len(sources) or 1
     if explicit:
-        source_label = "явный sold/rented"
+        label = "явный sold/rented"
     elif n_src >= 2:
-        source_label = f"{n_src} источника"
+        label = f"{n_src} источника"
     else:
-        source_label = "1 источник"
-    return {
-        "hyp": hyp,
-        "property": prop,
-        "listing": listing,
-        "features": feats,
-        "sources": sources,
-        "source_label": source_label,
-        "explicit_sold": explicit,
-    }
+        label = "1 источник"
+    return sources, label, explicit
+
+
+def _deal_cards(db: Session, hyps: list[DealHypothesis]) -> list[dict]:
+    """Same cards as before, without loading every sibling's description."""
+    if not hyps:
+        return []
+    prop_ids = list({int(h.property_id) for h in hyps if h.property_id})
+    listing_ids = list({int(h.listing_id) for h in hyps if h.listing_id})
+    props: dict[int, Property] = {}
+    listings: dict[int, Listing] = {}
+    siblings: dict[int, list[tuple]] = {}
+    for chunk in _chunks(prop_ids):
+        for prop in db.scalars(select(Property).where(Property.id.in_(chunk))):
+            props[int(prop.id)] = prop
+        for pid, source, raw in db.execute(
+            select(Listing.property_id, Listing.source, Listing.source_status_raw).where(
+                Listing.property_id.in_(chunk)
+            )
+        ):
+            if pid is None:
+                continue
+            siblings.setdefault(int(pid), []).append((source, raw))
+    for chunk in _chunks(listing_ids):
+        for listing in db.scalars(select(Listing).where(Listing.id.in_(chunk))):
+            listings[int(listing.id)] = listing
+    cards: list[dict] = []
+    for hyp in hyps:
+        prop = props.get(int(hyp.property_id)) if hyp.property_id else None
+        listing = listings.get(int(hyp.listing_id)) if hyp.listing_id else None
+        if listing is None and prop is not None:
+            listing = db.scalars(
+                select(Listing)
+                .where(Listing.property_id == prop.id)
+                .order_by(Listing.last_seen_at.desc())
+            ).first()
+        sources, label, explicit = _source_label(
+            siblings.get(int(prop.id), []) if prop is not None else []
+        )
+        cards.append(
+            {
+                "hyp": hyp,
+                "property": prop,
+                "listing": listing,
+                "features": _hyp_features(hyp),
+                "sources": sources,
+                "source_label": label,
+                "explicit_sold": explicit,
+            }
+        )
+    return cards
+
+
+def _deal_card(db: Session, hyp: DealHypothesis) -> dict:
+    return _deal_cards(db, [hyp])[0]
 
 
 @router.get("/deals", response_class=HTMLResponse)
@@ -1542,7 +1619,7 @@ def deals_page(
     if since is not None:
         q = q.where(DealHypothesis.created_at >= since)
     hyps = db.scalars(q.limit(100)).all()
-    cards = [_deal_card(db, h) for h in hyps]
+    cards = _deal_cards(db, list(hyps))
 
     counts = deal_bucket_counts(db, deal_type=deal_type, hours=hours if hours > 0 else None)
     period_label = {0: "всё время", 24: "за сутки", 168: "за неделю"}.get(

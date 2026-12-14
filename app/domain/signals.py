@@ -225,6 +225,26 @@ def _is_property_level_vanish(payload: dict | None) -> bool:
     return bool(payload) and payload.get("level") == "property"
 
 
+def _active_property_ids(db: Session, property_ids: list[int]) -> set[int]:
+    """Properties that still have an active or relisted listing."""
+    found: set[int] = set()
+    ids = list({int(i) for i in property_ids if i is not None})
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        rows = db.execute(
+            select(Listing.property_id)
+            .where(
+                Listing.property_id.in_(chunk),
+                Listing.status.in_(
+                    [ListingStatus.ACTIVE.value, ListingStatus.RELISTED.value]
+                ),
+            )
+            .distinct()
+        ).all()
+        found.update(int(row[0]) for row in rows if row[0] is not None)
+    return found
+
+
 def _count_property_vanished_events(
     db: Session,
     since: datetime,
@@ -246,28 +266,18 @@ def _count_property_vanished_events(
             Property.deal_type == deal_type
         )
     events = db.scalars(q).all()
-    counted: set[int] = set()
+    candidates: list[int] = []
+    seen: set[int] = set()
     for ev in events:
-        if not _is_property_level_vanish(ev.payload):
+        if not _is_property_level_vanish(ev.payload) or ev.property_id is None:
             continue
         pid = int(ev.property_id)
-        if pid in counted:
+        if pid in seen:
             continue
-        # Skip if object is active again on any source.
-        active = db.scalar(
-            select(func.count())
-            .select_from(Listing)
-            .where(
-                Listing.property_id == pid,
-                Listing.status.in_(
-                    [ListingStatus.ACTIVE.value, ListingStatus.RELISTED.value]
-                ),
-            )
-        )
-        if (active or 0) > 0:
-            continue
-        counted.add(pid)
-    return len(counted)
+        seen.add(pid)
+        candidates.append(pid)
+    still_active = _active_property_ids(db, candidates)
+    return sum(1 for pid in candidates if pid not in still_active)
 
 
 def listing_ids_for_vanished(
@@ -291,30 +301,23 @@ def listing_ids_for_vanished(
             Property.deal_type == deal_type
         )
     events = db.scalars(q).all()
-    ids: list[int] = []
+    chosen: list[tuple[int, int | None]] = []
     seen_properties: set[int] = set()
     for ev in events:
-        if not _is_property_level_vanish(ev.payload):
+        if not _is_property_level_vanish(ev.payload) or ev.property_id is None:
             continue
         pid = int(ev.property_id)
         if pid in seen_properties:
             continue
-        active = db.scalar(
-            select(func.count())
-            .select_from(Listing)
-            .where(
-                Listing.property_id == pid,
-                Listing.status.in_(
-                    [ListingStatus.ACTIVE.value, ListingStatus.RELISTED.value]
-                ),
-            )
-        )
-        if (active or 0) > 0:
-            continue
         seen_properties.add(pid)
-        lid = ev.listing_id
+        chosen.append((pid, int(ev.listing_id) if ev.listing_id is not None else None))
+    still_active = _active_property_ids(db, [pid for pid, _ in chosen])
+    ids: list[int] = []
+    for pid, lid in chosen:
+        if pid in still_active:
+            continue
         if lid is not None:
-            ids.append(int(lid))
+            ids.append(lid)
             continue
         rep = db.scalar(
             select(Listing.id)
@@ -436,7 +439,7 @@ def activity_summary(
     """In-UI alert counters for the chosen window (optionally sale/rent only)."""
     from app.domain.ttl_cache import cache_get
 
-    cache_key = f"activity_summary:{hours}:{deal_type or 'all'}"
+    cache_key = f"activity_summary:{db.get_bind().url}:{hours}:{deal_type or 'all'}"
 
     def _build() -> dict[str, int]:
         since = _since(hours)
@@ -493,7 +496,7 @@ def activity_summary(
             "likely_deals": likely_deals,
         }
 
-    return cache_get(cache_key, 30.0, _build)
+    return cache_get(cache_key, 900.0, _build)
 
 
 def recent_events(db: Session, *, hours: int = 24, limit: int = 40) -> list[PropertyEvent]:

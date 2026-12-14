@@ -244,10 +244,7 @@ def _slice_from_buckets(
     )
 
 
-def _rent_opex(raw: str | None, title: str | None, description: str | None) -> str:
-    """Stored opex wins. Otherwise the same text check as the listing card."""
-    from app.domain.signals import detect_opex
-
+def _stored_opex(raw: str | None) -> str | None:
     text = raw or ""
     if '"opex": "without"' in text or '"opex":"without"' in text:
         return "without"
@@ -255,6 +252,16 @@ def _rent_opex(raw: str | None, title: str | None, description: str | None) -> s
         return "with"
     if '"opex": "unknown"' in text or '"opex":"unknown"' in text:
         return "unknown"
+    return None
+
+
+def _rent_opex(raw: str | None, title: str | None, description: str | None) -> str:
+    """Stored opex wins. Otherwise the same text check as the listing card."""
+    from app.domain.signals import detect_opex
+
+    stored = _stored_opex(raw)
+    if stored is not None:
+        return stored
     return detect_opex(title, description)
 
 
@@ -296,11 +303,20 @@ def compute_all_market_stats(db: Session) -> dict[str, MarketSlice]:
         ).all()
         rent_rows = db.execute(
             select(
+                Listing.id,
                 *common,
-                Listing.description,
                 type_coerce(Listing.raw_extra, String).label("raw_extra"),
             ).where(*base, Listing.deal_type == "rent")
         ).all()
+        # Description is only needed when the ad has no stored opex.
+        need_text = [int(row.id) for row in rent_rows if _stored_opex(row.raw_extra) is None]
+        descriptions: dict[int, str | None] = {}
+        for start in range(0, len(need_text), 400):
+            chunk = need_text[start : start + 400]
+            for lid, description in db.execute(
+                select(Listing.id, Listing.description).where(Listing.id.in_(chunk))
+            ):
+                descriptions[int(lid)] = description
 
         def _take(row, *, description: str | None = None, raw: str | None = None):
             if row.exclude_from_stats:
@@ -334,17 +350,17 @@ def compute_all_market_stats(db: Session) -> dict[str, MarketSlice]:
                 sale_by[district].append(psm)
 
         for row in rent_rows:
-            got = _take(row, description=row.description, raw=row.raw_extra)
+            got = _take(row, raw=row.raw_extra)
             if got is None:
                 continue
-            psm, district, is_kyiv, description, raw = got
+            psm, district, is_kyiv, _, raw = got
             if psm < _RENT_PSM_MIN or psm > _RENT_PSM_MAX:
                 continue
             if is_kyiv or district:
                 rent_city.append(psm)
             if district in rent_by:
                 rent_by[district].append(psm)
-            opex = _rent_opex(raw, row.title, description)
+            opex = _rent_opex(raw, row.title, descriptions.get(int(row.id)))
             if opex == "with":
                 if is_kyiv or district:
                     rent_with_city.append(psm)
@@ -442,7 +458,7 @@ def count_active_inventory(db: Session) -> dict:
             "districts": districts,
         }
 
-    return cache_get("inventory_active", 180.0, _build)
+    return cache_get(f"inventory_active:{db.get_bind().url}", 900.0, _build)
 
 
 def rough_yield_by_district(market: dict) -> dict:

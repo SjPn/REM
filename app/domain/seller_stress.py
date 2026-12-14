@@ -85,7 +85,7 @@ def compute_seller_stress(
 ) -> list[DistrictStress]:
     """Тиск продавців 0–100 по району (гіпотеза): зникнення, релісти, дампи ціни."""
     # One scan builds sale+rent+all so mode toggle is free after first hit.
-    key = f"seller_stress_bundle:{days}"
+    key = f"seller_stress_bundle:{db.get_bind().url}:{days}"
 
     def _build() -> dict[str, list[DistrictStress]]:
         since = _since(days)
@@ -174,6 +174,6 @@ def compute_seller_stress(
             "all": _scores_for(by_mode["all"], active_all),
         }
 
-    bundle = cache_get(key, 180.0, _build)
+    bundle = cache_get(key, 900.0, _build)
     mode = deal_type if deal_type in ("sale", "rent") else "all"
     return bundle[mode]

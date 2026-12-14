@@ -239,6 +239,10 @@ def _sqlite_pragmas(dbapi_connection, _record) -> None:
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=5000")
     cursor.execute("PRAGMA temp_store=MEMORY")
+    # 128 MB page cache and a 256 MB map. The file is about 1.5 GB; the default 2 MB
+    # made every tab re-read the same pages from disk.
+    cursor.execute("PRAGMA cache_size=-131072")
+    cursor.execute("PRAGMA mmap_size=268435456")
     cursor.close()
 
 
@@ -283,5 +287,29 @@ def _migrate_sqlite(engine) -> None:
             text(
                 "CREATE INDEX IF NOT EXISTS ix_listings_deal_source_seen "
                 "ON listings (deal_type, source, last_seen_at)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_listings_deal_status_source "
+                "ON listings (deal_type, status, source)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_listings_deal_status_type "
+                "ON listings (deal_type, status, property_type)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_listings_property_status_source "
+                "ON listings (property_id, status, source)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_events_listing_type_time "
+                "ON property_events (listing_id, event_type, occurred_at)"
             )
         )
